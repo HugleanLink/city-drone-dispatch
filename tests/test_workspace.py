@@ -139,16 +139,27 @@ def test_build_uses_only_selected_historical_day_groups(monkeypatch):
     assert len(app.session_state.ground_model.quantiles) == 24
     assert any("贪心入选" in caption.value for caption in app.caption)
     display = next(widget for widget in app.radio if widget.label == "地图显示")
-    assert display.value == "航网示意图"
+    assert display.value == "OpenStreetMap 街道底图"
+    display.set_value("航网示意图").run()
     assert app.get("vega_lite_chart")
 
     selected = {"lat": 35.682, "lng": 139.753}
-    monkeypatch.setattr("src.ui.st_folium", lambda *args, **kwargs: {"last_clicked": selected})
-    display.set_value("OpenStreetMap 街道底图").run()
+    monkeypatch.setattr("src.ui.street_map", lambda *args, **kwargs: selected)
+    next(widget for widget in app.radio if widget.label == "地图显示").set_value("OpenStreetMap 街道底图").run()
     assert not app.exception
     revision = app.session_state.map_revision
     assert app.session_state[f"point_{revision}_pickup0"] == selected["lat"]
     assert app.session_state[f"point_{revision}_pickup1"] == selected["lng"]
+    algorithm = next(widget for widget in app.radio if widget.label == "查看算法")
+    algorithm.set_value("DBSCAN 聚类").run()
+    next(box for box in app.checkbox if box.label == "查看 DBSCAN 聚类图").check().run()
+    assert not app.exception
+    assert app.session_state.algorithm_report["dbscan"]["取货"]["centres"]
+    next(widget for widget in app.radio if widget.label == "查看算法").set_value("部署 NSGA-II").run()
+    before = app.session_state.network_version
+    preview = next(widget for widget in app.selectbox if widget.label == "预览部署方案")
+    preview.set_value("B").run()
+    assert app.session_state.network_version == before
 
 
 def test_single_page_manual_delivery(monkeypatch):
@@ -169,22 +180,27 @@ def test_single_page_manual_delivery(monkeypatch):
         expander.label for expander in app.expander
     }
     next(box for box in app.checkbox if box.label == "使用所选日组的全部订单").check().run()
+    next(widget for widget in app.number_input if widget.label == "医药健康").set_value(4.5).run()
     next(widget for widget in app.number_input if widget.label == "无人机最大载重 kg").set_value(.95).run()
     next(widget for widget in app.button if widget.label == "分析并构建航网").click().run()
     assert not app.exception
     net = app.session_state.network
     assert net.diagnostics["screened_orders"] == 6
+    assert net.diagnostics["order_values"]["health"] == 4.5
     assert net.rules.weight == .95 and Network.from_dict(asdict(net)) == net
     assert any(heading.value == "订单调度" for heading in app.subheader)
     assert all(heading.value != "配送效率对照" for heading in app.subheader)
-    assert any(expander.label == "运力配置" for expander in app.sidebar.expander)
+    assert any(expander.label == "估时与调度高级参数" for expander in app.sidebar.expander)
 
     def button(label):
         return next(widget for widget in app.button if widget.label == label)
 
+    next(widget for widget in app.number_input if widget.label == "订单备货 分钟").set_value(11).run()
     button("计算配送建议").click().run()
     assert not app.exception
     assert app.session_state.draft["plans"][0].mode == "ground"
+    job = app.session_state.draft["jobs"][0]
+    assert job.ready - job.arrival == 11
     button("确认可执行配送方案").click().run()
     original = app.session_state.manual_store.list()[0]
     assert original.source == app.session_state.profile_key and original.reservation
@@ -202,6 +218,7 @@ def test_single_page_manual_delivery(monkeypatch):
     assert not app.exception
     assert len(app.session_state.draft["plans"]) == 10
     assert not app.session_state.draft["report"]["fallback"]
+    next(box for box in app.selectbox if box.label == "查看联合方案").set_value("最低成本").run()
     button("确认可执行配送方案").click().run()
     records = app.session_state.manual_store.list()
     assert len(records) == 11 and len({record.order.id for record in records}) == 11

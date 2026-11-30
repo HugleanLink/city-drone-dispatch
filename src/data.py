@@ -33,7 +33,7 @@ def _timestamps(values):
             pd.Series(date_lookup[positions], index=values.index))
 
 
-def prepare(source, mapping=None, encoding="utf-8-sig"):
+def prepare(source, mapping=None, encoding="utf-8-sig", *, wait_max=120, delivery_max=180):
     if isinstance(source, bytes):
         if source[:2] == b"\x1f\x8b":
             with gzip.GzipFile(fileobj=io.BytesIO(source)) as archive:
@@ -83,10 +83,10 @@ def prepare(source, mapping=None, encoding="utf-8-sig"):
     date_pre, date_drive = (fetch_date-paid_date).dt.days, (arrived_date-fetch_date).dt.days
     pre = (f-df.minute + date_pre*1440).where(date_pre.notna(), pre)
     drive = (a-f + date_drive*1440).where(date_drive.notna(), drive)
-    reference = pre.between(0, 120) & drive.between(0, 180)
+    reference = pre.between(0, wait_max) & drive.between(0, delivery_max)
     df["reference_minutes"] = drive.where(reference).astype(float)
     df["pre_pickup"] = pre.where(reference).astype(float)
-    reference_late = int((valid & ((pre > 120) | (drive > 180))).sum())
+    reference_late = int((valid & ((pre > wait_max) | (drive > delivery_max))).sum())
     reference_invalid = int((valid & ~reference.fillna(False)).sum())
     active = valid & ~duplicated & df.minute.between(START, LAST_ARRIVAL-1)
     if not active.any():

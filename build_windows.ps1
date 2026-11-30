@@ -5,6 +5,7 @@ Set-Location -LiteralPath $PSScriptRoot
     --collect-all streamlit --collect-all streamlit_folium --copy-metadata streamlit `
     --exclude-module torch --exclude-module tensorflow --exclude-module IPython `
     --add-data 'streamlit_app.py:.' --add-data 'data/demo_orders.csv.gz:data' `
+    --add-data 'src/street_map:src/street_map' `
     --add-data 'data/demo_network.json:data' --add-data 'data/demo_planning.json.gz:data' launch_windows.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item -LiteralPath 'README.md' -Destination 'dist/DroneDispatch/README.md'

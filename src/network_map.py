@@ -2,6 +2,28 @@
 
 import altair as alt
 import pandas as pd
+from pathlib import Path
+from streamlit.components.v1 import declare_component
+
+
+_street_map = declare_component("city_street_map", path=str(Path(__file__).with_name("street_map")))
+
+
+def street_map(network, sites, paths, endpoints, key):
+    left, right, bottom, top = network.bounds
+    return _street_map(
+        bounds=(network.latlon(left, bottom), network.latlon(right, top)),
+        paths=[{"label": f"{name} · {kind} · {length:.2f} km", "points": points, "corridor": kind == "Hub 走廊"}
+               for name, points, length, kind in paths],
+        sites=[{"label": f"{role} {name} · {'已启用' if active else '未启用'}",
+                "point": point, "radius": 7 if role == "Hub" else 5,
+                "color": ("#a46208" if role == "Hub" else "#08776d") if active else "#98a6b5"}
+               for name, (point, role, active) in sites.items()],
+        endpoints=[{"label": label, "point": point, "color": color}
+                   for (label, point), color in zip(endpoints, ("#2460af", "#bd4c24"))],
+        key=key,
+        default=None,
+    )
 
 
 def map_sites(network, include_candidates):

@@ -15,11 +15,11 @@ from pymoo.optimize import minimize
 
 from .deployment import compromise, value
 from .model import match_order, minutes
+from .parameters import OperatingParameters, OrderValues
 from .sim import Plan, Slot
 
 
 DAY = 1440
-SHIFT = 480
 MAX_ORDERS = 10
 
 
@@ -28,13 +28,13 @@ def absolute_minute(timestamp):
     return stamp.toordinal() * DAY + 60 * stamp.hour + stamp.minute
 
 
-def staff_estimate(profile):
+def staff_estimate(profile, shift_hours=(0, 8, 16, 24)):
     frame = profile.rows
     valid = frame.reference_minutes.gt(0)
     count = frame.loc[valid, "count"]
     work = (count * frame.loc[valid, "reference_minutes"]).groupby(frame.loc[valid, "minute"] // 60).sum()
     hourly = (work.reindex(range(24), fill_value=0) * 1.3 / (60 * .8 * frame.group.nunique()))
-    return tuple(ceil(max(hourly[i:i + 8])) for i in (0, 8, 16))
+    return tuple(ceil(max(hourly.iloc[start:end])) for start, end in zip(shift_hours, shift_hours[1:]))
 
 
 @dataclass(frozen=True)
@@ -67,9 +67,11 @@ def grounds_used(plan):
     return sum(slot.end - slot.start for slot in plan.slots if slot.resource.startswith("rider:"))
 
 
-def operating_cost(plan, routes):
-    return .20 * grounds_used(plan) + (0 if plan.route is None else
-                                     2 * minutes(routes[plan.route].km, 65) * .15 + .50 + .50)
+def operating_cost(plan, routes, parameters=OperatingParameters()):
+    flight = (0 if plan.route is None else
+              2 * minutes(routes[plan.route].km, parameters.speed) * parameters.flight_minute
+              + parameters.mission_cost + parameters.handoff_cost)
+    return parameters.rider_minute * grounds_used(plan) + flight
 
 
 @dataclass(frozen=True)
@@ -81,10 +83,12 @@ class Job:
 
 
 class Dispatcher:
-    def __init__(self, network, speed, riders, aircraft):
+    def __init__(self, network, speed, riders, aircraft, parameters=OperatingParameters()):
         self.network, self.speed = network, speed
         self.routes = {route.id: route for route in network.routes}
         self.hub_aircraft = dict(aircraft)
+        self.parameters = parameters
+        self.shift_hours = parameters.shift_hours
         starts = network.rider_starts or (network.origin,)
         self.roster = {f"rider:{shift}:{i+1}": (shift, starts[i % len(starts)])
                        for shift, count in enumerate(riders) for i in range(count)}
@@ -117,18 +121,19 @@ class Dispatcher:
 
     def _leg_times(self, shift, free, position, origin, destination, available, now, terminal, just_in_time):
         earliest = max(now, free)
+        handoff = self.parameters.spoke_handoff if just_in_time else self.parameters.pickup
         for day in range(now // DAY, now // DAY + 2):
-            opening = day * DAY + shift * SHIFT
-            closing = opening + SHIFT
+            opening = day * DAY + self.shift_hours[shift] * 60
+            closing = day * DAY + self.shift_hours[shift+1] * 60
             start = max(opening, earliest)
             if start >= closing:
                 continue
             empty = self.speed.travel(position, origin, start)
-            fetch = max(start + empty, available) + 1
+            fetch = max(start + empty, available) + handoff
             end = fetch + self.speed.travel(origin, destination, fetch) + terminal
             if just_in_time and start + empty < available:
                 later = available - empty
-                later_fetch = max(later + self.speed.travel(position, origin, later), available) + 1
+                later_fetch = max(later + self.speed.travel(position, origin, later), available) + handoff
                 later_end = later_fetch + self.speed.travel(origin, destination, later_fetch) + terminal
                 if later_end <= end:
                     start, fetch, end = later, later_fetch, later_end
@@ -148,7 +153,8 @@ class Dispatcher:
                     ((rider, eta, order.dropoff),))
 
     def air(self, job, route, state, now, groups=None):
-        if route.km * 2 > 20:
+        p = self.parameters
+        if route.km * 2 > p.mission_km:
             return None
         planes = self.hub_aircraft.get(route.hub, 0)
         if not planes:
@@ -157,17 +163,17 @@ class Dispatcher:
                            for i in range(planes) if (name := f"aircraft:{route.hub}:{i+1}"))
         groups = self._groups(state) if groups is None else groups
         order = job.order
-        flight = minutes(route.km, 65)
+        flight = minutes(route.km, p.speed)
         best, score = None, None
         for crew in groups:
-            first = self._leg(crew, order.pickup, route.pickup, job.ready, now, terminal=1)
+            first = self._leg(crew, order.pickup, route.pickup, job.ready, now, terminal=p.hub_handoff)
             if not first:
                 continue
             rider, start, fetch, hub = first
             mount = max(hub, ready)
-            launch = mount + 2
-            parcel = launch + flight + 2
-            if score is not None and parcel + 1 > score[0]:
+            launch = mount + p.launch
+            parcel = launch + flight + p.unload
+            if score is not None and parcel + p.spoke_handoff > score[0]:
                 continue
             for other in groups:
                 person = (rider, crew[1], hub, route.pickup) if other[0] == rider else other
@@ -179,7 +185,7 @@ class Dispatcher:
                 if score is not None and key >= score:
                     continue
                 slots = (Slot(rider, start, hub, "首段接驳", order.id),
-                         Slot(plane, mount, parcel + flight + 3, "航空往返及周转", order.id),
+                         Slot(plane, mount, parcel + flight + p.turnaround, "航空往返及周转", order.id),
                          Slot(final, begin, eta, "末段接驳", order.id))
                 best = Plan("air", min(start, begin), eta, fetch, slots,
                             ((rider, hub, route.pickup), (final, eta, order.dropoff)), route.id,
@@ -218,8 +224,9 @@ class AllocationProblem(Problem):
     def __init__(self, dispatcher, jobs, state, now):
         self.dispatcher, self.jobs, self.now = dispatcher, jobs, now
         self.maximum = tuple(len(job.order.candidate_route_ids) for job in jobs)
-        self.weights = [1 + value(job.order, *(dispatcher.network.diagnostics or {}).get("price_cutoffs", (None, None)))
-                        for job in jobs]
+        diagnostics = dispatcher.network.diagnostics or {}
+        weights = OrderValues(**diagnostics.get("order_values", {}))
+        self.weights = [1 + value(job.order, *diagnostics.get("price_cutoffs", (None, None)), weights) for job in jobs]
         self.prefixes = {(): (state, ())}
         super().__init__(n_var=len(jobs), n_obj=3, n_ieq_constr=1, xl=0, xu=np.array(self.maximum), vtype=int)
 
@@ -241,7 +248,8 @@ class AllocationProblem(Problem):
             completed = [(plan, job, weight) for plan, job, weight in zip(plans, self.jobs, self.weights) if plan]
             objectives.append((sum(weight * (plan.eta - job.arrival) for plan, job, weight in completed),
                                sum(grounds_used(plan) for plan, _, _ in completed),
-                               sum(operating_cost(plan, self.dispatcher.routes) for plan, _, _ in completed)))
+                               sum(operating_cost(plan, self.dispatcher.routes, self.dispatcher.parameters)
+                                   for plan, _, _ in completed)))
             missing.append([len(self.jobs) - len(completed)])
         out["F"], out["G"] = np.asarray(objectives), np.asarray(missing)
 
@@ -281,7 +289,19 @@ def joint(dispatcher, jobs, state, now, threshold=0, population=100, generations
     if result.X is None:
         return jobs, tuple(plans), {"fallback": True, "pareto": 0, "objectives": None}
     objectives = np.atleast_2d(result.F)
-    selected = compromise(objectives)
-    _, chosen = problem.decode(np.atleast_2d(result.X)[selected])
+    selected = compromise(objectives, ties=(0, 2, 1))
+    options = {}
+    indices = []
+    for genes, scores in zip(np.atleast_2d(result.X), objectives):
+        _, plans = problem.decode(genes)
+        key = tuple(plans)
+        identifier = options.setdefault(key, (len(options)+1, scores.tolist()))[0]
+        indices.append(identifier)
+    named = {"综合折中": indices[selected],
+             **{label: indices[int(objectives[:, col].argmin())]
+                for col, label in enumerate(("最短价值加权耗时", "最省骑手", "最低成本"))}}
+    choices = {identifier: {"plans": plans, "objectives": scores}
+               for plans, (identifier, scores) in options.items()}
+    chosen = choices[named["综合折中"]]["plans"]
     return jobs, chosen, {"fallback": False, "pareto": len(objectives),
-                          "objectives": objectives[selected].tolist()}
+                          "objectives": objectives[selected].tolist(), "options": choices, "named": named}

@@ -5,15 +5,14 @@ import os
 from math import isfinite
 import tempfile
 from base64 import b64encode
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-import folium
 import pandas as pd
 import streamlit as st
-from streamlit_folium import st_folium
+from .algorithm_views import algorithm_results, joint_view
 
 from .batch import digest
 from .speed import fit_hourly
@@ -22,8 +21,9 @@ from .model import BUSINESS, MODES, Order
 from .workspace import ManualRecord, ManualStore
 from .cli import profile_extent
 from .deployment import deploy
-from .network_map import map_paths, map_sites, offline_map
-from .operations import MAX_ORDERS, Dispatcher, grounds_used, joint, operating_cost, saved_schedule, staff_estimate
+from .network_map import map_paths, map_sites, offline_map, street_map
+from .operations import MAX_ORDERS, Dispatcher, grounds_used, joint, operating_cost, saved_schedule
+from .settings_ui import fleet_controls, operating_controls, planning_controls
 
 ROOT = Path(__file__).resolve().parents[1]
 CLOUD = os.environ.get("DRONE_DISPATCH_MODE") != "local"
@@ -75,7 +75,6 @@ def activate(network, source, label, operation_profile, ground_model):
     s.network_version = digest(asdict(network))
     s.source = source
     s.source_label = label
-    s.default_staff = staff_estimate(operation_profile)
     s.draft = None
     s.map_click = None
     s.map_revision = s.get("map_revision", 0) + 1
@@ -94,15 +93,27 @@ def initialize():
         s.operation_profile = None
 
 
-def planning_settings():
-    with st.sidebar.expander("建网参数"):
-        hubs = st.number_input("贪心 Hub 数量上限", 1, 50, 15)
-        radius = st.number_input("两端直线接驳半径 km", min_value=.1, value=3., step=.1)
-        weight = st.number_input("无人机最大载重 kg", min_value=.1, value=2., step=.1)
-    return dict(max_hubs=hubs, radius=radius, weight=weight)
+def check_network_change():
+    s = st.session_state
+    if s.network is not None:
+        records, _ = s.manual_store.confirmed_state(s.source, s.network_version)
+        if any(record.delivered_at is None for record in records):
+            raise ValueError("当前航网还有已确认、未登记送达的订单。完成这些订单后可切换航网。")
 
 
-def data_panel(settings):
+def apply_preview(network):
+    s = st.session_state
+    try:
+        check_network_change()
+    except ValueError as error:
+        st.error(str(error))
+        return
+    activate(network, s.source, s.source_label, s.operation_profile, s.ground_model)
+    s.applied_notice = f"已切换到预览方案 · {len(network.routes)} 条可调度路径"
+    st.rerun()
+
+
+def data_panel(planning, operating):
     s = st.session_state
     st.subheader("导入与建网")
     upload = st.file_uploader("导入历史运营数据", type=["csv", "gz"], key="data_file")
@@ -110,17 +121,19 @@ def data_panel(settings):
         if not s.network:
             st.info("上传 CSV 或 CSV.GZ 后，选择用于规划与估时的历史订单。")
         return
-    if s.get("upload_token") != upload.file_id:
-        s.upload_token = upload.file_id
+    token = (upload.file_id, planning.wait_max, planning.delivery_max)
+    if s.get("upload_token") != token:
+        s.upload_token = token
         s.upload_error = None
         try:
             with st.spinner("校验历史订单…"):
                 payload = upload.getvalue()
                 fingerprint = hashlib.sha256(payload).hexdigest()
                 try:
-                    profile = prepare(payload)
+                    profile = prepare(payload, wait_max=planning.wait_max, delivery_max=planning.delivery_max)
                 except UnicodeDecodeError:
-                    profile = prepare(payload, encoding="gb18030")
+                    profile = prepare(payload, encoding="gb18030", wait_max=planning.wait_max,
+                                      delivery_max=planning.delivery_max)
                 s.profile, s.profile_key = profile, fingerprint
         except DATA_ERRORS as error:
             s.upload_error = f"导入失败 · {error}"
@@ -134,14 +147,26 @@ def data_panel(settings):
     use_all = st.checkbox("使用所选日组的全部订单", key=f"full_{s.profile_key}")
     count = (None if use_all else st.number_input("建网抽样上限", 1, max(1, available),
                                                  min(4_000, max(1, available)), key=f"count_{s.profile_key}_{available}"))
+    snapshot = (s.profile_key, tuple(selected), count, planning, operating.speed, operating.mission_km)
+    if s.network and s.get("planning_snapshot") != snapshot:
+        st.caption("建网输入已更改。点击「分析并构建航网」后应用到新网络。")
+    if notice := s.pop("applied_notice", None):
+        st.success(notice)
     if st.button("分析并构建航网", type="primary", disabled=not selected):
         try:
+            if planning.clean_km[0] >= planning.clean_km[1] or planning.quantiles[0] >= planning.quantiles[1]:
+                raise ValueError("清洗距离和适飞分位点的下限须小于上限")
+            check_network_change()
+            report = {"speed": {}}
             with st.spinner("拟合距离与分时估时，搜索航网部署方案…"):
                 pool = profile_for_groups(profile, selected)
                 orders = planning_sample(pool, count)
-                network = deploy(orders, pool.origin, profile_extent(pool), **settings)
-                ground_model = fit_hourly(pool)
+                network = deploy(orders, pool.origin, profile_extent(pool), parameters=planning,
+                                 speed=operating.speed, mission_km=operating.mission_km, report=report)
+                ground_model = fit_hourly(pool, clean_km=planning.clean_km,
+                                          delivery_max=planning.delivery_max, report=report["speed"])
             activate(network, s.profile_key, upload.name[:255], pool, ground_model)
+            s.planning_snapshot, s.algorithm_report = snapshot, report
             st.success(f"已启用新航网 · {len(network.routes)} 条可调度路径")
         except DATA_ERRORS as error:
             st.error(f"建网失败 · {error}")
@@ -165,22 +190,6 @@ def map_panel(defaults):
         low, high = diag["distance_window"]
         st.caption(f"适飞距离 {low:.2f}–{high:.2f} km · {diag.get('candidate_method', '未形成候选站点')}"
                    + (" · 使用备用距离区间" if diag["distance_fallback"] else ""))
-        with st.expander("航网目标与地面估时"):
-            if objectives := diag.get("deployment_objectives"):
-                cost, lost, ground = objectives
-                st.write(f"综合部署方案 · 样本成本 {cost:,.0f} 元 · "
-                         f"价值加权损失率 {lost:.1%} · 地面依赖度 {ground:.1%}")
-            if alternatives := diag.get("alternative_sites"):
-                st.dataframe([
-                    {"方案": label, "启用 Hub": hubs, "启用 Spoke": spokes, "启用 Hub 走廊": corridors}
-                    for label, (hubs, spokes, corridors) in alternatives.items()
-                ], hide_index=True)
-            st.dataframe([{"出发时段": f"{i:02d}:00", "P50（分钟/km）": round(p50, 2),
-                           "P90（分钟/km）": round(p90, 2), "GMM 分量": detail["components"],
-                           "拟合样本": detail["samples"]}
-                          for i, ((p50, p90), detail) in enumerate(zip(s.ground_model.quantiles,
-                                                                     s.ground_model.diagnostics))],
-                         hide_index=True)
     if not network.routes:
         st.info("规划订单未形成满足载重、航程与两端接驳条件的航段，地面配送仍可计算。")
     show_corridors = bool(corridors) and st.checkbox(
@@ -192,7 +201,7 @@ def map_panel(defaults):
         show_candidates = st.checkbox("同时显示未启用的规划站点")
     else:
         show_candidates = False
-    style = st.radio("地图显示", ("航网示意图", "OpenStreetMap 街道底图"), horizontal=True)
+    style = st.radio("地图显示", ("OpenStreetMap 街道底图", "航网示意图"), horizontal=True)
     prefix = f"point_{s.map_revision}_"
     sites = map_sites(network, True) if show_candidates else active_sites
     paths = list(map_paths(network, corridors if show_corridors else ()))
@@ -205,31 +214,7 @@ def map_panel(defaults):
         st.caption("红线为可调度路径，紫色虚线为 Hub 走廊。可直接输入坐标，或切换街道底图点选位置。")
         return
     target = st.radio("地图点击设置", ("取货点", "目的地"), horizontal=True)
-    base_map = folium.Map(location=network.origin, zoom_start=13, tiles="OpenStreetMap", control_scale=True)
-    left, right, bottom, top = network.bounds
-    base_map.fit_bounds([network.latlon(left, bottom), network.latlon(right, top)])
-    layers = folium.FeatureGroup(name="航网与新单")
-    for name, points, length, kind in paths:
-        is_corridor = kind == "Hub 走廊"
-        folium.PolyLine(points, color="#725296" if is_corridor else "#c7212a", weight=2,
-                        dash_array="5 6" if is_corridor else None,
-                        tooltip=f"{name} · {kind} · {length:.2f} km").add_to(layers)
-    for name, (point, role, active) in sites.items():
-        outline = "#394352" if active else "#aab6c5"
-        tooltip = f"{role} {name} · {'已启用' if active else '未启用'}"
-        if role == "Hub":
-            marker = folium.CircleMarker(point, radius=7, color=outline, weight=2,
-                                         fill=True, fill_color="#ffdb44" if active else "#e6ecf3",
-                                         fill_opacity=1, tooltip=tooltip)
-        else:
-            marker = folium.RegularPolygonMarker(point, number_of_sides=3, radius=5, rotation=0,
-                                                  color=outline, weight=1, fill_color="#fff",
-                                                  fill_opacity=1, tooltip=tooltip)
-        marker.add_to(layers)
-    for (label, point), (color, icon) in zip(endpoints, (("blue", "shopping-bag"), ("orange", "flag"))):
-        folium.Marker(point, tooltip=label, icon=folium.Icon(color=color, icon=icon, prefix="fa")).add_to(layers)
-    clicked = st_folium(base_map, key=f"network_map_{s.map_revision}", feature_group_to_add=layers,
-                        height=500, use_container_width=True, returned_objects=["last_clicked"]).get("last_clicked")
+    clicked = street_map(network, sites, paths, endpoints, key=f"network_map_{s.map_revision}")
     if clicked and clicked != s.map_click:
         s.map_click = clicked
         key = "pickup" if target == "取货点" else "dropoff"
@@ -245,7 +230,7 @@ def guide_for(job, ground, air, chosen):
             "ready": job.ready - midnight}
 
 
-def output_rows(jobs, plans, routes):
+def output_rows(jobs, plans, routes, operating):
     rows = []
     for job, plan in zip(jobs, plans):
         midnight = job.arrival - job.order.arrival
@@ -254,7 +239,7 @@ def output_rows(jobs, plans, routes):
                      "航段": plan.route if plan else None, "预计送达": hhmm(plan.eta - midnight) if plan else "—",
                      "端到端（分钟）": plan.eta - job.arrival if plan else None,
                      "骑手占用（分钟）": grounds_used(plan) if plan else None,
-                     "预计成本（元）": round(operating_cost(plan, routes), 2) if plan else None})
+                     "预计成本（元）": round(operating_cost(plan, routes, operating), 2) if plan else None})
     return rows
 
 
@@ -273,13 +258,12 @@ def render_reservations(jobs, plans):
                            "结束": hhmm(slot.end-midnight)} for slot in plan.slots], hide_index=True)
 
 
-def order_panel(defaults, riders, fleet):
+def order_panel(defaults, riders, fleet, operating):
     s = st.session_state
     st.subheader("订单调度")
     revision = f"{s.map_revision}_{s.get('order_revision', 0)}"
     number = st.number_input("本次录入订单数", 1, MAX_ORDERS, 1, key=f"count_{revision}")
     day = st.date_input("下单日期", today(), key=f"day_{revision}")
-    threshold = st.number_input("单笔采用空地的最小节时（分钟）", 0, 60, 0, key=f"threshold_{revision}")
     fields = ("取货纬度", "取货经度", "送达纬度", "送达经度")
     prefix = f"point_{s.map_revision}_"
     points = [s.get(prefix + name + str(k), fallback[k])
@@ -310,7 +294,7 @@ def order_panel(defaults, riders, fleet):
                                                   for field in fields}})
         inputs = edited.astype(object).where(pd.notna(edited), None).to_dict("records")
     input_key = digest([day.isoformat(), inputs, s.network_version])
-    signature = digest([input_key, riders, fleet, threshold])
+    signature = digest([input_key, riders, fleet, asdict(operating)])
     draft = s.get("draft")
     same = draft and draft["signature"] == signature
     recorded = bool(draft and draft.get("input_key") == input_key and draft["confirmed"])
@@ -318,7 +302,7 @@ def order_panel(defaults, riders, fleet):
     if st.button("重算剩余订单" if retry else "计算配送建议" if number == 1 else "计算联合调度",
                  type="primary", disabled=recorded and not retry):
         try:
-            dispatcher = Dispatcher(s.network, s.ground_model, riders, fleet)
+            dispatcher = Dispatcher(s.network, s.ground_model, riders, fleet, operating)
             records, version = s.manual_store.confirmed_state(s.source, s.network_version)
             state = saved_schedule(records)
             if retry:
@@ -336,16 +320,16 @@ def order_panel(defaults, riders, fleet):
                     if price is not None and (not isfinite(float(price)) or float(price) < 0):
                         raise ValueError("订单价格须为非负数")
                     minute = clock(when)
-                    order = Order("M-" + uuid4().hex, minute, minute + 8, None, tuple(coordinates[:2]),
+                    order = Order("M-" + uuid4().hex, minute, minute + operating.preparation, None, tuple(coordinates[:2]),
                                   tuple(coordinates[2:]), businesses[item["业务"]], weight, price, source="manual")
                     jobs.append(dispatcher.job(order, stamp))
             now = max(max(job.arrival for job in jobs), draft["now"] if retry else 0)
             with st.spinner("按当前骑手和无人机状态计算…"):
                 if len(jobs) == 1:
-                    ground, air, plan = dispatcher.immediate(jobs[0], state, now, threshold)
+                    ground, air, plan = dispatcher.immediate(jobs[0], state, now)
                     plans, report = (plan,), None
                 else:
-                    jobs, plans, report = joint(dispatcher, jobs, state, now, threshold)
+                    jobs, plans, report = joint(dispatcher, jobs, state, now)
                     ground = air = None
             s.draft = draft = dict(signature=signature, input_key=input_key, now=now,
                                    jobs=tuple(jobs), plans=plans, ground=ground, air=air,
@@ -373,7 +357,9 @@ def order_panel(defaults, riders, fleet):
         if report["fallback"]:
             st.info("未找到完整可行的联合方案，按单笔规则分配可执行订单。")
         else:
-            weighted, occupied, cost = report["objectives"]
+            option = joint_view(report, key=f"joint_solution_{jobs[0].order.id}")
+            plans = option["plans"]
+            weighted, occupied, cost = option["objectives"]
             st.caption(f"{report['pareto']} 个非支配方案 · 价值加权耗时 {weighted:.1f} · "
                        f"骑手占用 {occupied:.0f} 分钟 · 配送成本 {cost:.2f} 元")
     else:
@@ -393,7 +379,7 @@ def order_panel(defaults, riders, fleet):
             chosen = st.radio("人工确认方式", modes, index=modes.index(guide["mode"]),
                               format_func=MODES.get, horizontal=True, key=f"manual_mode_{revision}_{signature[:10]}")
             plans = (options[chosen],)
-    st.dataframe(output_rows(jobs, plans, draft["routes"]), hide_index=True)
+    st.dataframe(output_rows(jobs, plans, draft["routes"], operating), hide_index=True)
     render_reservations(jobs, plans)
     if st.button("确认可执行配送方案", disabled=not any(plans)):
         try:
@@ -451,20 +437,6 @@ def manual_history():
             st.caption("确认配送方式后，可以在这里登记实际送达。")
 
 
-def resource_panel():
-    s = st.session_state
-    hubs = sorted({site["id"] for site in s.network.candidates if site["active"] and site["role"] == "Hub"}
-                  | {route.hub for route in s.network.routes})
-    slots = ("00:00–08:00", "08:00–16:00", "16:00–24:00")
-    with st.sidebar.expander("运力配置"):
-        riders = tuple(st.number_input(f"{label} 骑手数", min_value=0, value=count, step=1,
-                                       key=f"riders_{s.map_revision}_{i}")
-                       for i, (label, count) in enumerate(zip(slots, s.default_staff)))
-        fleet = {hub: st.number_input(f"{hub} 无人机数", 0, 100, 5, key=f"fleet_{s.map_revision}_{hub}")
-                 for hub in hubs}
-    return riders, fleet
-
-
 def header_logo():
     return b64encode((ROOT / "assets" / "cauc.png").read_bytes()).decode("ascii")
 
@@ -478,12 +450,19 @@ def main():
                 f'<h1 class="app-title">{TITLE}</h1>'
                 '<div class="app-subtitle">Drone Delivery Network and Air–Ground Dispatch</div></div>',
                 unsafe_allow_html=True)
-    data_panel(planning_settings())
+    planning = planning_controls()
+    operating, roster = operating_controls()
+    data_panel(planning, operating)
     s = st.session_state
     network = s.network
     if network is None:
         return
-    riders, fleet = resource_panel()
+    riders, fleet = fleet_controls(roster, network, s.operation_profile, operating, s.map_revision)
+    current_speed = network.diagnostics.get("planning_speed", operating.speed)
+    current_range = network.rules.leg_max * 2
+    if (current_speed, current_range) != (operating.speed, operating.mission_km):
+        roster.caption("速度或航程已修改，重新建网后生效。当前订单沿用已启用航网的设置。")
+        operating = replace(operating, speed=current_speed, mission_km=current_range)
     defaults = ((network.routes[0].pickup, network.routes[0].dropoff) if network.routes
                 else (network.origin, network.origin))
     st.divider()
@@ -491,5 +470,8 @@ def main():
     with map_column:
         map_panel(defaults)
     with order_column:
-        order_panel(defaults, riders, fleet)
+        if riders is not None:
+            order_panel(defaults, riders, fleet, operating)
     manual_history()
+    if s.get("algorithm_report"):
+        algorithm_results(network, s.ground_model, s.planning_snapshot[3], s.algorithm_report, apply_preview)

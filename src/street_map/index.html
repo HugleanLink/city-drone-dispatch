@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <link rel="stylesheet" href="leaflet/leaflet.css">
+  <style>
+    body { margin: 0; font: 14px system-ui, sans-serif; }
+    #map { height: 494px; background: #e8edf3; border-radius: 8px; }
+    #status { position: absolute; z-index: 1000; top: 8px; right: 8px; margin: 0;
+              max-width: calc(100% - 65px); padding: 6px 9px; border-radius: 5px;
+              color: #17304a; background: #fffffff0; }
+  </style>
+  <script defer src="leaflet/leaflet.js"></script>
+  <script defer src="map.js"></script>
+</head>
+<body>
+  <div id="map" aria-label="可点选取送位置的街道地图"></div>
+  <p id="status" role="status">正在初始化街道地图…</p>
+</body>
+</html>

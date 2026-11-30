@@ -27,14 +27,46 @@ def mixture(values, minimum_components=1):
     return best, scores
 
 
-def distance_screen(distances):
-    model, scores = mixture(distances, minimum_components=2)
+def distribution(values, model, *, log_scale=False):
+    shown = np.exp(values) if log_scale else values
+    if not len(shown):
+        return {"bars": [], "curves": [], "components": []}
+    bounds = (shown[0] * .9, shown[0] * 1.1) if log_scale and shown.min() == shown.max() else None
+    count, edges = np.histogram(shown, bins=40, density=True, range=bounds)
+    bars = [{"start": float(a), "end": float(b), "density": float(c)}
+            for a, b, c in zip(edges, edges[1:], count)]
+    curves, components = [], []
     if model is not None:
-        targets = np.flatnonzero((model.means_[:, 0] >= 1) & (model.means_[:, 0] <= 6))
+        axis = np.linspace(edges[0], edges[-1], 161)
+        transform = np.log(axis) if log_scale else axis
+        density = np.zeros(len(axis))
+        for i, (weight, mean, covariance) in enumerate(zip(model.weights_, model.means_[:, 0], model.covariances_)):
+            sd = np.sqrt(covariance[0, 0])
+            pdf = weight * np.exp(-.5*((transform-mean)/sd)**2) / (sd * np.sqrt(2*np.pi))
+            if log_scale:
+                pdf /= axis
+            density += pdf
+            curves.extend({"x": float(x), "density": float(y), "series": f"分量 {i+1}"} for x, y in zip(axis, pdf))
+            components.append({"分量": i+1, "权重": float(weight),
+                               "位置": float(np.exp(mean) if log_scale else mean), "拟合标准差": float(sd)})
+        curves.extend({"x": float(x), "density": float(y), "series": "混合分布"} for x, y in zip(axis, density))
+    return {"bars": bars, "curves": curves, "components": components}
+
+
+def distance_screen(distances, *, target=(1., 6.), posterior=.5, quantiles=(.05, .95), report=None):
+    distances = np.asarray(distances, dtype=float)
+    model, scores = mixture(distances, minimum_components=2)
+    if report is not None:
+        report.update(distribution(distances, model), bic=scores, sample_size=len(distances))
+    if model is not None:
+        targets = np.flatnonzero((model.means_[:, 0] >= target[0]) & (model.means_[:, 0] <= target[1]))
+        if report is not None:
+            report.update(targets=[int(i + 1) for i in targets], fitted=model.n_components)
         if len(targets):
-            chosen = np.asarray(distances)[model.predict_proba(np.asarray(distances).reshape(-1, 1))[:, targets].sum(1) > .5]
+            probabilities = model.predict_proba(np.asarray(distances).reshape(-1, 1))[:, targets].sum(1)
+            chosen = distances[probabilities > posterior]
             if len(chosen):
-                low, high = (round(float(q), 2) for q in np.quantile(chosen, [.05, .95]))
+                low, high = (round(float(q), 2) for q in np.quantile(chosen, quantiles))
                 if low < high:
                     return low, high, len(chosen) / len(distances), scores, False
     return 1., 5., .5, scores, True
@@ -61,13 +93,14 @@ class HourlySpeeds:
         return ceil(haversine(start, end) * factor - 1e-10)
 
 
-def fit_hourly(profile, minimum_samples=40):
+def fit_hourly(profile, minimum_samples=40, *, clean_km=(.1, 20.), delivery_max=180, report=None):
     frame = profile.rows
     pickup = frame[["pickup_latitude", "pickup_longitude"]].to_numpy()
     dropoff = frame[["dropoff_latitude", "dropoff_longitude"]].to_numpy()
     km = distances_between(pickup, dropoff)
     duration = frame.reference_minutes.to_numpy(float)
-    valid = (km >= .1) & (km <= 20) & (duration > 0) & (duration <= 180) & frame.pre_pickup.notna().to_numpy()
+    valid = ((km > 0) & (km >= clean_km[0]) & (km <= clean_km[1]) & (duration > 0) & (duration <= delivery_max)
+             & frame.pre_pickup.notna().to_numpy())
     if not valid.any():
         raise ValueError("没有可用于拟合有效配送速度的取货至送达记录")
     hours = ((frame.minute.to_numpy()[valid] + frame.pre_pickup.to_numpy()[valid]) % 1440 // 60).astype(int)
@@ -94,6 +127,8 @@ def fit_hourly(profile, minimum_samples=40):
             cached[source] = (tuple(float(x) for x in np.quantile(60 * np.exp(-draws), [.5, .9])),
                               {"hours": list(source), "samples": len(sample), "bic": scores,
                                "components": model.n_components if model is not None else 1})
+            if report is not None:
+                report[source] = distribution(sample, model, log_scale=True)
         estimates, details = cached[source]
         quantiles.append(estimates)
         diagnostics.append(details)
