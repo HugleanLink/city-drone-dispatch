@@ -13,14 +13,14 @@ def street_map(network, sites, paths, endpoints, key):
     left, right, bottom, top = network.bounds
     return _street_map(
         bounds=(network.latlon(left, bottom), network.latlon(right, top)),
-        paths=[{"label": f"{name} · {kind} · {length:.2f} km", "points": points, "corridor": kind == "Hub 走廊"}
+        paths=[{"label": f"{name}（{kind}，{length:.2f} km）", "points": points, "corridor": kind == "Hub 走廊"}
                for name, points, length, kind in paths],
-        sites=[{"label": f"{role} {name} · {'已启用' if active else '未启用'}",
+        sites=[{"label": f"{role} {name}（{'已启用' if active else '未启用'}）",
                 "point": point, "radius": 7 if role == "Hub" else 5,
                 "color": ("#a46208" if role == "Hub" else "#08776d") if active else "#98a6b5"}
                for name, (point, role, active) in sites.items()],
-        endpoints=[{"label": label, "point": point, "color": color}
-                   for (label, point), color in zip(endpoints, ("#2460af", "#bd4c24"))],
+        endpoints=[{"label": label, "point": point, "color": "#2460af" if label.endswith("取货点") else "#bd4c24"}
+                   for label, point in endpoints],
         key=key,
         default=None,
     )
@@ -59,14 +59,15 @@ def offline_map(network, sites, paths, endpoints):
                         "纬度": point[0], "经度": point[1]})
     for label, point in endpoints:
         x, y = network.xy(point)
-        markers.append({"x": x, "y": y, "标记": label, "类型": label, "纬度": point[0], "经度": point[1]})
-    points = pd.DataFrame(markers)
+        kind = "取货点" if label.endswith("取货点") else "目的地"
+        markers.append({"x": x, "y": y, "标记": label, "类型": kind, "纬度": point[0], "经度": point[1]})
+    points = pd.DataFrame(markers, columns=["x", "y", "标记", "类型", "纬度", "经度"])
     styles = {"已启用 Hub": ("#a46208", "square"), "已启用 Spoke": ("#08776d", "triangle-up"),
               "未启用 Hub": ("#98a6b5", "square"), "未启用 Spoke": ("#c2cad4", "triangle-up"),
               "取货点": ("#2460af", "circle"), "目的地": ("#bd4c24", "diamond")}
     present = set(points["类型"])
     kinds = [kind for kind in styles if kind in present]
-    colors, shapes = zip(*(styles[kind] for kind in kinds))
+    colors, shapes = zip(*(styles[kind] for kind in kinds)) if kinds else ([], [])
     points_chart = alt.Chart(points).mark_point(filled=True, stroke="#fff", strokeWidth=1, size=165).encode(
         **xy, color=alt.Color("类型:N", scale=alt.Scale(domain=kinds, range=colors), title=None),
         shape=alt.Shape("类型:N", scale=alt.Scale(domain=kinds, range=shapes), legend=None),

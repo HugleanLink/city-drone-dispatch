@@ -290,18 +290,6 @@ def joint(dispatcher, jobs, state, now, threshold=0, population=100, generations
         return jobs, tuple(plans), {"fallback": True, "pareto": 0, "objectives": None}
     objectives = np.atleast_2d(result.F)
     selected = compromise(objectives, ties=(0, 2, 1))
-    options = {}
-    indices = []
-    for genes, scores in zip(np.atleast_2d(result.X), objectives):
-        _, plans = problem.decode(genes)
-        key = tuple(plans)
-        identifier = options.setdefault(key, (len(options)+1, scores.tolist()))[0]
-        indices.append(identifier)
-    named = {"综合折中": indices[selected],
-             **{label: indices[int(objectives[:, col].argmin())]
-                for col, label in enumerate(("最短价值加权耗时", "最省骑手", "最低成本"))}}
-    choices = {identifier: {"plans": plans, "objectives": scores}
-               for plans, (identifier, scores) in options.items()}
-    chosen = choices[named["综合折中"]]["plans"]
+    _, chosen = problem.decode(np.atleast_2d(result.X)[selected])
     return jobs, chosen, {"fallback": False, "pareto": len(objectives),
-                          "objectives": objectives[selected].tolist(), "options": choices, "named": named}
+                          "objectives": objectives[selected].tolist()}

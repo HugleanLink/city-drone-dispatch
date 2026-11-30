@@ -43,7 +43,7 @@ function initialize() {
   overlays = L.layerGroup().addTo(map);
   map.on("click", ({ latlng }) => {
     post("streamlit:setComponentValue", {
-      value: { lat: latlng.lat, lng: latlng.lng, selection: ++sequence },
+      value: { lat: latlng.lat, lng: latlng.lng, selection: `${performance.timeOrigin}:${++sequence}` },
       dataType: "json"
     });
   });

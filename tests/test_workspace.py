@@ -150,12 +150,10 @@ def test_build_uses_only_selected_historical_day_groups(monkeypatch):
     revision = app.session_state.map_revision
     assert app.session_state[f"point_{revision}_pickup0"] == selected["lat"]
     assert app.session_state[f"point_{revision}_pickup1"] == selected["lng"]
-    algorithm = next(widget for widget in app.radio if widget.label == "查看算法")
-    algorithm.set_value("DBSCAN 聚类").run()
-    next(box for box in app.checkbox if box.label == "查看 DBSCAN 聚类图").check().run()
-    assert not app.exception
     assert app.session_state.algorithm_report["dbscan"]["取货"]["centres"]
-    next(widget for widget in app.radio if widget.label == "查看算法").set_value("部署 NSGA-II").run()
+    assert {"适飞距离 GMM", "网格 K-means", "DBSCAN 聚类", "部署 NSGA-II", "分时地面估时"} <= {
+        heading.value for heading in app.subheader
+    }
     before = app.session_state.network_version
     preview = next(widget for widget in app.selectbox if widget.label == "预览部署方案")
     preview.set_value("B").run()
@@ -198,6 +196,8 @@ def test_single_page_manual_delivery(monkeypatch):
     next(widget for widget in app.number_input if widget.label == "订单备货 分钟").set_value(11).run()
     button("计算配送建议").click().run()
     assert not app.exception
+    assert any(heading.value == "配送建议：地面直送" for heading in app.subheader)
+    assert not any(widget.label == "下单日期" for widget in app.date_input)
     assert app.session_state.draft["plans"][0].mode == "ground"
     job = app.session_state.draft["jobs"][0]
     assert job.ready - job.arrival == 11
@@ -214,11 +214,30 @@ def test_single_page_manual_delivery(monkeypatch):
     button("录入下一批").click().run()
     widget = next(item for item in app.number_input if item.label == "本次录入订单数")
     widget.set_value(10).run()
+    assert button("计算联合调度").disabled
+    click = {}
+    monkeypatch.setattr("src.ui.street_map", lambda *args, **kwargs: click.get("current"))
+    revision = f"{app.session_state.map_revision}_{app.session_state.order_revision}"
+    take, drop = (35.68, 139.75), (35.69, 139.77)
+    for sequence, (index, role, point) in enumerate(((0, "pickup", take), (1, "dropoff", drop),
+                                                     (1, "pickup", take), (0, "dropoff", drop))):
+        app.button(key=f"choose_{revision}_{index}_{role}").click().run()
+        assert app.session_state.map_target == (revision, index, role)
+        click["current"] = {"lat": point[0], "lng": point[1], "selection": sequence}
+        app.run()
+        assert app.session_state.multi_points[revision, index, role] == point
+        assert app.session_state.map_target is None
+    assert button("计算联合调度").disabled
+    points = dict(app.session_state.multi_points)
+    points.update({(revision, i, role): point for i in range(2, 10)
+                   for role, point in (("pickup", take), ("dropoff", drop))})
+    app.session_state["multi_points"] = points
+    app.run()
     button("计算联合调度").click().run()
     assert not app.exception
     assert len(app.session_state.draft["plans"]) == 10
     assert not app.session_state.draft["report"]["fallback"]
-    next(box for box in app.selectbox if box.label == "查看联合方案").set_value("最低成本").run()
+    assert not any(box.label == "查看联合方案" for box in app.selectbox)
     button("确认可执行配送方案").click().run()
     records = app.session_state.manual_store.list()
     assert len(records) == 11 and len({record.order.id for record in records}) == 11

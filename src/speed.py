@@ -27,24 +27,25 @@ def mixture(values, minimum_components=1):
     return best, scores
 
 
-def distribution(values, model, *, log_scale=False):
+def distribution(values, model, *, log_scale=False, display_max):
     shown = np.exp(values) if log_scale else values
     if not len(shown):
         return {"bars": [], "curves": [], "components": []}
-    bounds = (shown[0] * .9, shown[0] * 1.1) if log_scale and shown.min() == shown.max() else None
-    count, edges = np.histogram(shown, bins=40, density=True, range=bounds)
+    # Limit the plotted range while retaining the full fitted distribution and its sample weight.
+    edges = np.linspace(0, display_max, 49)
+    count = np.histogram(shown, bins=edges)[0] / (len(shown) * np.diff(edges))
     bars = [{"start": float(a), "end": float(b), "density": float(c)}
             for a, b, c in zip(edges, edges[1:], count)]
     curves, components = [], []
     if model is not None:
-        axis = np.linspace(edges[0], edges[-1], 161)
-        transform = np.log(axis) if log_scale else axis
+        axis = np.linspace(0, display_max, 241)
+        transform = np.log(np.maximum(axis, 1e-9)) if log_scale else axis
         density = np.zeros(len(axis))
         for i, (weight, mean, covariance) in enumerate(zip(model.weights_, model.means_[:, 0], model.covariances_)):
             sd = np.sqrt(covariance[0, 0])
             pdf = weight * np.exp(-.5*((transform-mean)/sd)**2) / (sd * np.sqrt(2*np.pi))
             if log_scale:
-                pdf /= axis
+                pdf /= np.maximum(axis, 1e-9)
             density += pdf
             curves.extend({"x": float(x), "density": float(y), "series": f"分量 {i+1}"} for x, y in zip(axis, pdf))
             components.append({"分量": i+1, "权重": float(weight),
@@ -57,7 +58,7 @@ def distance_screen(distances, *, target=(1., 6.), posterior=.5, quantiles=(.05,
     distances = np.asarray(distances, dtype=float)
     model, scores = mixture(distances, minimum_components=2)
     if report is not None:
-        report.update(distribution(distances, model), bic=scores, sample_size=len(distances))
+        report.update(distribution(distances, model, display_max=6), bic=scores, sample_size=len(distances))
     if model is not None:
         targets = np.flatnonzero((model.means_[:, 0] >= target[0]) & (model.means_[:, 0] <= target[1]))
         if report is not None:
@@ -128,7 +129,7 @@ def fit_hourly(profile, minimum_samples=40, *, clean_km=(.1, 20.), delivery_max=
                               {"hours": list(source), "samples": len(sample), "bic": scores,
                                "components": model.n_components if model is not None else 1})
             if report is not None:
-                report[source] = distribution(sample, model, log_scale=True)
+                report[source] = distribution(sample, model, log_scale=True, display_max=30)
         estimates, details = cached[source]
         quantiles.append(estimates)
         diagnostics.append(details)
