@@ -131,10 +131,16 @@ def test_build_uses_only_selected_historical_day_groups(monkeypatch):
     monkeypatch.setattr(st, "file_uploader", lambda *args, **kwargs: upload)
     app = AppTest.from_file(entrypoint, default_timeout=20).run()
 
+    assert next(widget for widget in app.sidebar.number_input if widget.label == "两端直线接驳半径 km").value == 2
     next(widget for widget in app.multiselect if widget.label == "历史日组").set_value(["1", "2", "3"]).run()
     next(widget for widget in app.button if widget.label == "分析并构建航网").click().run()
     assert not app.exception
     assert app.session_state.network.diagnostics["screened_orders"] == 3
+    network = app.session_state.network
+    assert network.rules.access_km == 2
+    assert network.diagnostics["active_deployment"] == "B"
+    assert network.diagnostics["deployment_objectives"] == network.diagnostics["alternatives"]["B"]
+    assert any("当前部署方案：B：覆盖优先" in element.value for element in app.markdown)
     assert set(app.session_state.operation_profile.rows.group) == {"1", "2", "3"}
     assert len(app.session_state.ground_model.quantiles) == 24
     assert any("贪心入选" in caption.value for caption in app.caption)
@@ -156,7 +162,8 @@ def test_build_uses_only_selected_historical_day_groups(monkeypatch):
     }
     before = app.session_state.network_version
     preview = next(widget for widget in app.selectbox if widget.label == "预览部署方案")
-    preview.set_value("B").run()
+    assert preview.value == "B"
+    preview.set_value("C").run()
     assert app.session_state.network_version == before
 
 

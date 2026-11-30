@@ -6,6 +6,13 @@ from .deployment import dbscan_sites, select_deployment
 from .network_map import map_paths, map_sites, offline_map
 
 
+DEPLOYMENT_LABELS = {"A": "A：成本优先", "B": "B：覆盖优先", "C": "C：综合折中"}
+
+
+def deployment_label(identifier):
+    return DEPLOYMENT_LABELS.get(identifier, f"Pareto 方案 {identifier}")
+
+
 def chart(rows):
     return alt.Chart(alt.Data(values=rows))
 
@@ -91,11 +98,10 @@ def deployment_view(network, report, on_apply):
         st.info("本轮未生成部署备选。")
         return
     named = report["named"]
-    labels = {"A": "A：成本优先", "B": "B：覆盖优先", "C": "C：综合折中"}
     rows = []
     for identifier, option in options.items():
         cost, loss, reliance = option["objectives"]
-        names = " / ".join(labels[key] for key, value in named.items() if value == identifier)
+        names = " / ".join(deployment_label(key) for key, value in named.items() if value == identifier)
         rows.append({"编号": identifier, "代表方案": names, "总成本（元）": cost, "价值加权覆盖率": 1-loss,
                      "地面依赖度": reliance, "Hub": sum(option["hubs"]), "Spoke": sum(option["spokes"]),
                      "走廊": len(option["corridors"])})
@@ -105,18 +111,19 @@ def deployment_view(network, report, on_apply):
         tooltip=["编号:O", "代表方案:N", "总成本（元）:Q", "Hub:Q", "Spoke:Q", "走廊:Q",
                  alt.Tooltip("价值加权覆盖率:Q", format=".1%"), alt.Tooltip("地面依赖度:Q", format=".1%")])
          .properties(height=320))
-    st.dataframe([{"方案": labels[key], **next(row for row in rows if row["编号"] == identifier)}
+    st.dataframe([{"方案": deployment_label(key), **next(row for row in rows if row["编号"] == identifier)}
                   for key, identifier in named.items()], hide_index=True)
-    identifiers = [*labels, *options]
-    selected = st.selectbox("预览部署方案", identifiers, index=2,
-                            format_func=lambda x: labels[x] if x in labels else f"Pareto 方案 {x}")
+    identifiers = [*DEPLOYMENT_LABELS, *options]
+    active = network.diagnostics.get("active_deployment", "C")
+    selected = st.selectbox("预览部署方案", identifiers, index=identifiers.index(active),
+                            key=f"deployment_preview_{st.session_state.map_revision}", format_func=deployment_label)
     option = options[named.get(selected, selected)]
     preview = select_deployment(network, option)
     st.caption(f"预览：{sum(option['hubs'])} 个 Hub、{sum(option['spokes'])} 个 Spoke，共 {len(preview.routes)} 条可调度路径。")
     show(offline_map(preview, map_sites(preview, False), list(map_paths(preview, preview.diagnostics["hub_corridors"])),
                      (("取货点", preview.origin), ("目的地", preview.origin))))
     if st.button("设为当前航网", disabled=preview == network):
-        on_apply(preview)
+        on_apply(select_deployment(network, option, selection=selected))
 
 
 def algorithm_results(network, model, planning, report, on_apply):
@@ -126,6 +133,9 @@ def algorithm_results(network, model, planning, report, on_apply):
     sites = map_sites(network, False)
     hubs = sum(role == "Hub" for _, role, _ in sites.values())
     spokes = sum(role == "Spoke" for _, role, _ in sites.values())
+    active = info.get("active_deployment")
+    if active is not None:
+        st.write(f"当前部署方案：{deployment_label(active)}，两端接驳半径 {network.rules.access_km:g} km。")
     st.write(f"最终启用 {hubs} 个 Hub、{spokes} 个 Spoke，共 {len(network.routes)} 条可调度路径。")
     if "site_candidates" in info:
         candidates, spoke_candidates = info["site_candidates"]

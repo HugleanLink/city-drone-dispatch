@@ -8,7 +8,7 @@ def planning_controls():
     with st.sidebar.expander("建网参数"):
         base = dict(
             max_hubs=st.number_input("贪心 Hub 数量上限", 1, 50, 15),
-            radius=st.number_input("两端直线接驳半径 km", min_value=.1, value=3., step=.1),
+            radius=st.number_input("两端直线接驳半径 km", min_value=.1, value=PlanningParameters.radius, step=.1),
             weight=st.number_input("无人机最大载重 kg", min_value=.1, value=2., step=.1),
             slow_bonus=st.number_input("高耗时加成系数", min_value=0., value=.3, step=.05),
         )

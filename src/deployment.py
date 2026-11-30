@@ -181,7 +181,7 @@ class DeploymentProblem(Problem):
                                     1 - counts / max(self.estimated, 1)])
 
 
-def deploy(orders, origin, extent, *, max_hubs=15, weight=2., radius=3.,
+def deploy(orders, origin, extent, *, max_hubs=15, weight=2., radius=PlanningParameters.radius,
            population=100, generations=200, parameters=None, speed=65., mission_km=20., report=None):
     p = parameters or PlanningParameters(max_hubs=max_hubs, weight=weight, radius=radius,
                                          population=population, generations=generations)
@@ -242,13 +242,12 @@ def deploy(orders, origin, extent, *, max_hubs=15, weight=2., radius=3.,
                                         mutation=PM(eta=20, prob=.1), eliminate_duplicates=True),
                           ("n_gen", p.generations), seed=p.seed)
     objectives = np.atleast_2d(result.F)
-    selected = compromise(objectives)
     deployed = problem.decode(result.X)
     info["pareto_solutions"] = len(objectives)
-    info["deployment_objectives"] = objectives[selected].tolist()
-    examples = (("A", objectives[:, 0].argmin()), ("B", objectives[:, 1].argmin()), ("C", selected))
-    info["alternatives"] = {label: objectives[index].tolist() for label, index in examples}
-    info["alternative_sites"] = {label: [int(mask[index].sum()) for mask in deployed] for label, index in examples}
+    examples = {"A": objectives[:, 0].argmin(), "B": objectives[:, 1].argmin(), "C": compromise(objectives)}
+    info["alternatives"] = {label: objectives[index].tolist() for label, index in examples.items()}
+    info["alternative_sites"] = {label: [int(mask[index].sum()) for mask in deployed]
+                                 for label, index in examples.items()}
     sites = [dict(id=f"H{i+1}", role="Hub", location=point, active=False)
              for i, point in enumerate(hubs)]
     sites.extend(dict(id=f"S{i+1}", role="Spoke", location=point, active=False,
@@ -264,7 +263,7 @@ def deploy(orders, origin, extent, *, max_hubs=15, weight=2., radius=3.,
                 "corridors": tuple(pair for pair, active in zip(pairs, active_e) if active),
                 "objectives": objectives[index].tolist()}
 
-    chosen = option(selected)
+    chosen = option(examples["B"])
     if report is not None:
         unique = {}
         labels = {}
@@ -273,11 +272,11 @@ def deploy(orders, origin, extent, *, max_hubs=15, weight=2., radius=3.,
             key = (entry["hubs"], entry["spokes"], entry["corridors"])
             labels[index] = unique.setdefault(key, (len(unique)+1, entry))[0]
         report["options"] = {identifier: entry for identifier, entry in unique.values()}
-        report["named"] = {label: labels[index] for label, index in examples}
-    return select_deployment(base, chosen)
+        report["named"] = {label: labels[index] for label, index in examples.items()}
+    return select_deployment(base, chosen, selection="B")
 
 
-def select_deployment(network, option):
+def select_deployment(network, option, *, selection=None):
     hubs = [s["location"] for s in network.candidates if s["role"] == "Hub"]
     spokes = [s for s in network.candidates if s["role"] == "Spoke"]
     parents = [int(s["assigned_hub"][1:])-1 for s in spokes]
@@ -285,6 +284,8 @@ def select_deployment(network, option):
     info = {**network.diagnostics, "deployment_objectives": option["objectives"],
             "hub_corridors": [dict(id=f"H{a+1}-H{b+1}", start=hubs[a], end=hubs[b],
                                    km=haversine(hubs[a], hubs[b])) for a, b in enabled]}
+    if selection is not None:
+        info["active_deployment"] = selection
     sites = tuple({**site, "active": value} for site, value in zip(network.candidates, (*option["hubs"], *option["spokes"])))
     routes = runtime_routes(hubs, [s["location"] for s in spokes], parents, option["hubs"], option["spokes"],
                             enabled, max_km=network.rules.leg_max)

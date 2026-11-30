@@ -36,7 +36,7 @@ SPOKE_FACILITY = Facility(60_000, 5, 120, 20, 8_000, 5_000, 96_000, .3)
 class PlanningParameters:
     max_hubs: int = 15
     weight: float = 2.
-    radius: float = 3.
+    radius: float = 2.
     wait_max: int = 120
     delivery_max: int = 180
     clean_km: tuple = (.1, 20.)
