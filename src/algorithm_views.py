@@ -133,9 +133,6 @@ def algorithm_results(network, model, planning, report, on_apply):
     sites = map_sites(network, False)
     hubs = sum(role == "Hub" for _, role, _ in sites.values())
     spokes = sum(role == "Spoke" for _, role, _ in sites.values())
-    active = info.get("active_deployment")
-    if active is not None:
-        st.write(f"当前部署方案：{deployment_label(active)}，两端接驳半径 {network.rules.access_km:g} km。")
     st.write(f"最终启用 {hubs} 个 Hub、{spokes} 个 Spoke，共 {len(network.routes)} 条可调度路径。")
     if "site_candidates" in info:
         candidates, spoke_candidates = info["site_candidates"]

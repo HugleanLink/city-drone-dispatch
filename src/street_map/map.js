@@ -21,7 +21,7 @@ function label(text) {
 }
 
 function initialize() {
-  map = L.map("map", { scrollWheelZoom: false });
+  map = L.map("map", { scrollWheelZoom: true });
   L.control.scale({ imperial: false }).addTo(map);
   const tiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 19,

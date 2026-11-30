@@ -140,7 +140,8 @@ def test_build_uses_only_selected_historical_day_groups(monkeypatch):
     assert network.rules.access_km == 2
     assert network.diagnostics["active_deployment"] == "B"
     assert network.diagnostics["deployment_objectives"] == network.diagnostics["alternatives"]["B"]
-    assert any("当前部署方案：B：覆盖优先" in element.value for element in app.markdown)
+    assert any("最终启用" in element.value for element in app.markdown)
+    assert not any("当前部署方案：" in element.value for element in app.markdown)
     assert set(app.session_state.operation_profile.rows.group) == {"1", "2", "3"}
     assert len(app.session_state.ground_model.quantiles) == 24
     assert any("贪心入选" in caption.value for caption in app.caption)
