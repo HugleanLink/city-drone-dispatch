@@ -175,6 +175,7 @@ def deploy(orders, origin, extent, *, max_hubs=15, weight=2., radius=3.,
         info["candidate_method"] = "DBSCAN"
     else:
         info["candidate_method"] = "网格 K-means"
+    info["site_candidates"] = [len(hubs), len(spokes)]
     if not hubs:
         return replace(base, diagnostics=info)
     hubs, start_cover = _choose_hubs(p, hubs, weights, duration[suitable], radius, max_hubs)
@@ -194,13 +195,13 @@ def deploy(orders, origin, extent, *, max_hubs=15, weight=2., radius=3.,
                           ("n_gen", generations), seed=42)
     objectives = np.atleast_2d(result.F)
     selected = compromise(objectives)
-    active_h, active_s, active_e = (arr[0] for arr in problem.decode(np.atleast_2d(result.X)[selected]))
+    deployed = problem.decode(result.X)
+    active_h, active_s, active_e = (arr[selected] for arr in deployed)
     info["pareto_solutions"] = len(objectives)
     info["deployment_objectives"] = objectives[selected].tolist()
-    info["alternatives"] = {
-        label: objectives[index].tolist()
-        for label, index in (("A", objectives[:, 0].argmin()), ("B", objectives[:, 1].argmin()), ("C", selected))
-    }
+    examples = (("A", objectives[:, 0].argmin()), ("B", objectives[:, 1].argmin()), ("C", selected))
+    info["alternatives"] = {label: objectives[index].tolist() for label, index in examples}
+    info["alternative_sites"] = {label: [int(mask[index].sum()) for mask in deployed] for label, index in examples}
     sites = [dict(id=f"H{i+1}", role="Hub", location=point, active=bool(active_h[i]))
              for i, point in enumerate(hubs)]
     sites.extend(dict(id=f"S{i+1}", role="Spoke", location=point, active=bool(active_s[i]),

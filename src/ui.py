@@ -22,6 +22,7 @@ from .model import BUSINESS, MODES, Order
 from .workspace import ManualRecord, ManualStore
 from .cli import profile_extent
 from .deployment import deploy
+from .network_map import map_paths, map_sites, offline_map
 from .operations import MAX_ORDERS, Dispatcher, grounds_used, joint, operating_cost, saved_schedule, staff_estimate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -152,11 +153,14 @@ def map_panel(defaults):
     st.subheader("航网地图")
     diag = network.diagnostics or {}
     corridors = diag.get("hub_corridors", [])
-    hubs = len({site["id"] for site in network.candidates if site["active"] and site["role"] == "Hub"}
-               | {route.hub for route in network.routes})
-    spokes = len({route.spoke for route in network.routes}
-                 | {site["id"] for site in network.candidates if site["active"] and site["role"] == "Spoke"})
-    st.caption(f"{hubs} 个 Hub、{spokes} 个 Spoke、{len(network.routes)} 条航段")
+    active_sites = map_sites(network, False)
+    hubs = sum(role == "Hub" for _, role, _ in active_sites.values())
+    spokes = sum(role == "Spoke" for _, role, _ in active_sites.values())
+    st.caption(f"最终启用 {hubs} 个 Hub、{spokes} 个 Spoke · {len(network.routes)} 条可调度路径")
+    shortlist = sum(site["role"] == "Hub" for site in network.candidates)
+    if "site_candidates" in diag:
+        candidates, spoke_candidates = diag["site_candidates"]
+        st.caption(f"候选站 {candidates} 个 Hub、{spoke_candidates} 个 Spoke · 贪心入选 {shortlist} 个 Hub")
     if diag.get("distance_window"):
         low, high = diag["distance_window"]
         st.caption(f"适飞距离 {low:.2f}–{high:.2f} km · {diag.get('candidate_method', '未形成候选站点')}"
@@ -166,6 +170,11 @@ def map_panel(defaults):
                 cost, lost, ground = objectives
                 st.write(f"综合部署方案 · 样本成本 {cost:,.0f} 元 · "
                          f"价值加权损失率 {lost:.1%} · 地面依赖度 {ground:.1%}")
+            if alternatives := diag.get("alternative_sites"):
+                st.dataframe([
+                    {"方案": label, "启用 Hub": hubs, "启用 Spoke": spokes, "启用 Hub 走廊": corridors}
+                    for label, (hubs, spokes, corridors) in alternatives.items()
+                ], hide_index=True)
             st.dataframe([{"出发时段": f"{i:02d}:00", "P50（分钟/km）": round(p50, 2),
                            "P90（分钟/km）": round(p90, 2), "GMM 分量": detail["components"],
                            "拟合样本": detail["samples"]}
@@ -179,39 +188,46 @@ def map_panel(defaults):
         help="紫色虚线为已启用的 Hub 间走廊。红线为调度可用的 Hub–Spoke 路径。")
     if not network.routes and diag.get("screened_out"):
         st.caption("初筛排除 · " + "；".join(f"{reason}：{count:,} 单" for reason, count in diag["screened_out"].items()))
-    target = st.radio("地图点击设置", ("取货点", "目的地"), horizontal=True)
+    if shortlist > hubs or len(network.candidates) > len(active_sites):
+        show_candidates = st.checkbox("同时显示未启用的规划站点")
+    else:
+        show_candidates = False
+    style = st.radio("地图显示", ("航网示意图", "OpenStreetMap 街道底图"), horizontal=True)
     prefix = f"point_{s.map_revision}_"
+    sites = map_sites(network, True) if show_candidates else active_sites
+    paths = list(map_paths(network, corridors if show_corridors else ()))
+    endpoints = [
+        (label, tuple(s.get(prefix + key + str(i), defaults[index][i]) for i in range(2)))
+        for index, (key, label) in enumerate((("pickup", "取货点"), ("dropoff", "目的地")))
+    ]
+    if style == "航网示意图":
+        st.altair_chart(offline_map(network, sites, paths, endpoints), width="stretch")
+        st.caption("红线为可调度路径，紫色虚线为 Hub 走廊。可直接输入坐标，或切换街道底图点选位置。")
+        return
+    target = st.radio("地图点击设置", ("取货点", "目的地"), horizontal=True)
     base_map = folium.Map(location=network.origin, zoom_start=13, tiles="OpenStreetMap", control_scale=True)
     left, right, bottom, top = network.bounds
     base_map.fit_bounds([network.latlon(left, bottom), network.latlon(right, top)])
     layers = folium.FeatureGroup(name="航网与新单")
-    sites = {}
-    for corridor in corridors if show_corridors else ():
-        folium.PolyLine([corridor["start"], corridor["end"]], color="#725296", weight=2, dash_array="5 6",
-                        tooltip=f"{corridor['id']} · Hub 间规划走廊 · {corridor['km']:.2f} km").add_to(layers)
-    for route in network.routes:
-        folium.PolyLine([route.pickup, *route.via, route.dropoff], color="#c7212a",
-                        weight=2, opacity=.42, tooltip=f"{route.id} · {route.km:.2f} km").add_to(layers)
-        sites[route.hub] = (route.pickup, "Hub")
-        sites[route.spoke] = (route.dropoff, "Spoke")
-    for site in network.candidates:
-        if site["active"]:
-            sites.setdefault(site["id"], (site["location"], site["role"]))
-    for name, (point, role) in sites.items():
-        outline = "#394352"
-        tooltip = f"{role} {name}"
+    for name, points, length, kind in paths:
+        is_corridor = kind == "Hub 走廊"
+        folium.PolyLine(points, color="#725296" if is_corridor else "#c7212a", weight=2,
+                        dash_array="5 6" if is_corridor else None,
+                        tooltip=f"{name} · {kind} · {length:.2f} km").add_to(layers)
+    for name, (point, role, active) in sites.items():
+        outline = "#394352" if active else "#aab6c5"
+        tooltip = f"{role} {name} · {'已启用' if active else '未启用'}"
         if role == "Hub":
             marker = folium.CircleMarker(point, radius=7, color=outline, weight=2,
-                                         fill=True, fill_color="#ffdb44", fill_opacity=1, tooltip=tooltip)
+                                         fill=True, fill_color="#ffdb44" if active else "#e6ecf3",
+                                         fill_opacity=1, tooltip=tooltip)
         else:
             marker = folium.RegularPolygonMarker(point, number_of_sides=3, radius=5, rotation=0,
                                                   color=outline, weight=1, fill_color="#fff",
                                                   fill_opacity=1, tooltip=tooltip)
         marker.add_to(layers)
-    for index, (key, label, color) in enumerate((("pickup", "取货点", "blue"), ("dropoff", "目的地", "orange"))):
-        point = tuple(s.get(prefix + key + str(i), defaults[index][i]) for i in range(2))
-        folium.Marker(point, tooltip=label, icon=folium.Icon(color=color,
-                      icon="shopping-bag" if key == "pickup" else "flag", prefix="fa")).add_to(layers)
+    for (label, point), (color, icon) in zip(endpoints, (("blue", "shopping-bag"), ("orange", "flag"))):
+        folium.Marker(point, tooltip=label, icon=folium.Icon(color=color, icon=icon, prefix="fa")).add_to(layers)
     clicked = st_folium(base_map, key=f"network_map_{s.map_revision}", feature_group_to_add=layers,
                         height=500, use_container_width=True, returned_objects=["last_clicked"]).get("last_clicked")
     if clicked and clicked != s.map_click:

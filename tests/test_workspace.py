@@ -137,6 +137,18 @@ def test_build_uses_only_selected_historical_day_groups(monkeypatch):
     assert app.session_state.network.diagnostics["screened_orders"] == 3
     assert set(app.session_state.operation_profile.rows.group) == {"1", "2", "3"}
     assert len(app.session_state.ground_model.quantiles) == 24
+    assert any("贪心入选" in caption.value for caption in app.caption)
+    display = next(widget for widget in app.radio if widget.label == "地图显示")
+    assert display.value == "航网示意图"
+    assert app.get("vega_lite_chart")
+
+    selected = {"lat": 35.682, "lng": 139.753}
+    monkeypatch.setattr("src.ui.st_folium", lambda *args, **kwargs: {"last_clicked": selected})
+    display.set_value("OpenStreetMap 街道底图").run()
+    assert not app.exception
+    revision = app.session_state.map_revision
+    assert app.session_state[f"point_{revision}_pickup0"] == selected["lat"]
+    assert app.session_state[f"point_{revision}_pickup1"] == selected["lng"]
 
 
 def test_single_page_manual_delivery(monkeypatch):
